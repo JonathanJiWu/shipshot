@@ -75,7 +75,7 @@ A phone's status bar takes the colour of the top of its screenshot, so it reads 
 | `shipshot compose [projects…] [--html]` | Only frame them, from the sources already there |
 | `shipshot check [projects…] [--json]` | What changed in each project's repository since it was last checked |
 | `shipshot mark <projects…> \| --all` | Record projects as checked today |
-| `shipshot new [--json]` | Your public repositories that aren't in the config yet |
+| `shipshot new [--since <date> \| --all] [--json]` | Your public repositories pushed since the oldest check that aren't in the config yet |
 | `shipshot list [--json]` | The projects, their layouts and shots |
 | `shipshot init [--force]` | Start a config, and install the Claude Code skill |
 
@@ -180,11 +180,15 @@ client-work   never        no repository to check
 1 to look at. Checks are recorded in .shipshot/state.json.
 ```
 
-`shipshot new` lists your public repositories that no project covers, skipping forks, archived repositories and those in `ignore`.
+`shipshot new` lists your public repositories that no project covers, skipping forks, archived repositories and those in `ignore`. It suggests only those pushed since the oldest check in `.shipshot/state.json`, so years-old experiments stay out of the way. `--since 2026-06-01` picks another date, and `--all` lists them all, as it does before the first check.
 
 Once a project's write-up is current, `shipshot mark <project>` records its repository's commit, release and site in `.shipshot/state.json`. Commit that file, and the history of every refresh stays with the site.
 
 GitHub's public API needs no token, but without one it allows 60 requests an hour. A check takes about four per project. shipshot uses `GITHUB_TOKEN`, `GH_TOKEN` or the `gh` CLI's sign-in if there is one.
+
+When the API refuses a repository (rate limited, or a proxy that only lets some repositories through), `check` and `mark` read it with git, which needs no token for a public repository. `check` compares its head commit with the recorded one and lists the new commits, from a clone of the commits alone. `mark` records that commit. Git can't see releases, the live site or archiving, so those stay as last recorded, and the report says `read with git` (`"via": "git"` in `--json`). Set `SHIPSHOT_GIT` to use another git.
+
+Behind a proxy (`HTTPS_PROXY`, as in Claude Code cloud sessions), Node's `fetch` only uses it with `NODE_USE_ENV_PROXY=1`. On Node 22.21 or later, `check`, `mark` and `new` set that themselves; set `NODE_USE_ENV_PROXY=0` to stop them. On older Node the API calls go direct, and the git fallback does the rest.
 
 ## With Claude Code
 

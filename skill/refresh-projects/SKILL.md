@@ -34,7 +34,12 @@ Run `shipshot check --json`. For each project you get `status`:
 - `no-repo`: nothing to compare against (professional work, say); never touch it unless asked;
 - `error`: say so in the hand-over, and move on.
 
-If the owner asked for new projects, also run `shipshot new --json`.
+A report with `"via": "git"` was read with git because GitHub's API refused the repository
+(`refused` says how): its commits are counted, but a new release or site can't be seen. Look
+at the repository's releases and homepage yourself before you call it current.
+
+If the owner asked for new projects, also run `shipshot new --json`. It suggests repositories
+pushed since the oldest check; `--all` lists every one, `--since <YYYY-MM-DD>` another date.
 
 ## 3. Update each write-up
 
@@ -105,7 +110,7 @@ must be taken by hand, a claim you couldn't confirm). Don't merge it.
 | Command | What it does |
 |---|---|
 | `shipshot check [ids…] [--json]` | What changed in each repository since it was last checked |
-| `shipshot new [--json]` | Public repositories of `owner` that the config doesn't cover |
+| `shipshot new [--since <date> \| --all] [--json]` | Public repositories of `owner`, pushed since the oldest check, that the config doesn't cover |
 | `shipshot shots [ids…]` | Capture the sources, then frame them into the finished shots |
 | `shipshot capture [ids…] [--only <shot>]` | Only capture sources |
 | `shipshot compose [ids…]` | Only frame, from the sources already there |

@@ -4,7 +4,7 @@ import { launch, loadPlaywright } from './browser.js';
 import { captureShot, downloadShot, saveSource } from './capture.js';
 import { composeProject, sourceFile } from './compose.js';
 import { loadConfig } from './config.js';
-import { checkProject, client, findToken, markProject, newRepos, readState, statePath, writeState } from './github.js';
+import { checkProject, client, findToken, gitRunner, markProject, newRepos, oldestCheck, readState, statePath, writeState } from './github.js';
 import { init } from './init.js';
 import { UserError, color, kb, rel } from './util.js';
 
@@ -19,7 +19,8 @@ ${color.bold('Commands')}
   compose [projects…]   only render the shots, from the sources already there
   check [projects…]     what changed in each project's repo since you last checked it
   mark [projects…]      record projects as checked today, once their write-ups are current
-  new                   your public repos that aren't in the config yet (needs owner)
+  new                   your public repos pushed since the oldest check that aren't in
+                        the config yet (needs owner)
   list                  the projects, their layouts and shots
   init                  start a config and install the refresh-projects skill for Claude Code
 
@@ -27,14 +28,30 @@ ${color.bold('Options')}
   -c, --config <file>   the config (default: ./shipshot.config.js)
       --only <shot>     capture: just this shot of each project
       --json            check, new, list: machine-readable output
-      --all             mark: every project
+      --all             mark: every project; new: every repo, however old
+      --since <date>    new: repos pushed since this date (YYYY-MM-DD)
       --html            compose: keep each composition's HTML beside its image
       --force           init: replace an installed skill with this version's
   -h, --help            this help
   -v, --version         the version
 
 With no projects named, a command works on all of them.
+
+check, mark and new read GitHub's API, with GITHUB_TOKEN, GH_TOKEN or the gh CLI's sign-in if
+there is one. When the API refuses a repository, check and mark read its commits with git.
 `;
+
+const OPTIONS = /** @type {const} */ ({
+  config: { type: 'string', short: 'c' },
+  only: { type: 'string' },
+  json: { type: 'boolean' },
+  all: { type: 'boolean' },
+  since: { type: 'string' },
+  html: { type: 'boolean' },
+  force: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
+});
 
 export async function main(argv = process.argv.slice(2)) {
   let args;
@@ -42,16 +59,7 @@ export async function main(argv = process.argv.slice(2)) {
     args = parseArgs({
       args: argv,
       allowPositionals: true,
-      options: {
-        config: { type: 'string', short: 'c' },
-        only: { type: 'string' },
-        json: { type: 'boolean' },
-        all: { type: 'boolean' },
-        html: { type: 'boolean' },
-        force: { type: 'boolean' },
-        help: { type: 'boolean', short: 'h' },
-        version: { type: 'boolean', short: 'v' },
-      },
+      options: OPTIONS,
     });
   } catch (e) {
     console.error(`${e.message}\n\n${HELP}`);
@@ -189,8 +197,40 @@ function list(config, projects, { json }) {
   return 0;
 }
 
+/** The GitHub client for check, mark and new. SHIPSHOT_GIT names another git to use. */
+async function github(env = process.env) {
+  return client({ token: await findToken(env), git: gitRunner(env.SHIPSHOT_GIT || 'git'), hint: proxyHint(env) });
+}
+
+const proxyOf = (env) => env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
+
+/** Node's fetch ignores HTTPS_PROXY unless NODE_USE_ENV_PROXY=1 (Node 22.21 and 24 on). */
+export function proxyHint(env = process.env) {
+  if (!proxyOf(env) || env.NODE_USE_ENV_PROXY) return '';
+  return "HTTPS_PROXY is set, but Node's fetch only goes through it with NODE_USE_ENV_PROXY=1 (Node 22.21 or later)";
+}
+
+/**
+ * Whether to run again with NODE_USE_ENV_PROXY=1, so that fetch goes through HTTPS_PROXY: a
+ * proxy is set, NODE_USE_ENV_PROXY isn't (set it to 0 to opt out) and this Node supports it.
+ */
+export function wantsProxy(env = process.env, version = process.versions.node) {
+  if (!proxyOf(env) || env.NODE_USE_ENV_PROXY !== undefined) return false;
+  const [major, minor] = version.split('.').map(Number);
+  return major >= 24 || (major === 22 && minor >= 21);
+}
+
+/** The command an argument list runs, or null. */
+export function commandOf(argv) {
+  try {
+    return parseArgs({ args: argv, allowPositionals: true, options: OPTIONS }).positionals[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function check(config, projects, { json }) {
-  const gh = client({ token: await findToken() });
+  const gh = await github();
   const state = await readState(config);
   const reports = [];
   for (const p of projects) reports.push(await checkProject(gh, p, state.projects[p.id]));
@@ -207,9 +247,11 @@ async function check(config, projects, { json }) {
     if (r.status === 'current') parts.push(color.green('up to date'));
     if (r.status === 'unchecked') parts.push(color.cyan('not checked yet'));
     if (r.commits) parts.push(color.yellow(`${r.commits} new commit${r.commits === 1 ? '' : 's'}`));
+    else if (r.commits === null && r.status === 'changed') parts.push(color.yellow('new commits'));
     if (r.newRelease) parts.push(color.yellow(`release ${r.newRelease.tag}`));
     if (r.homepage) parts.push(color.yellow(`site ${r.homepage.to ?? 'removed'}`));
     if (r.archived) parts.push(color.yellow('archived'));
+    if (r.via === 'git') parts.push(color.dim('read with git'));
     console.log(`${r.id.padEnd(width)}${color.dim(when)}${parts.join(color.dim(' · '))}`);
     if (r.status === 'changed' || r.status === 'unchecked') {
       for (const c of r.recent ?? []) console.log(`${' '.repeat(width + 13)}${color.dim(`${c.sha} ${c.message}`)}`);
@@ -217,21 +259,27 @@ async function check(config, projects, { json }) {
   }
   const stale = reports.filter((r) => r.status === 'changed' || r.status === 'unchecked').length;
   const failed = reports.filter((r) => r.status === 'error').length;
+  const byGit = reports.filter((r) => r.via === 'git');
   const summary = [stale ? `${stale} to look at.` : failed ? '' : 'Nothing new.', failed ? `${failed} couldn't be checked.` : ''].filter(Boolean).join(' ');
+  if (byGit.length) {
+    console.log(color.dim(`\nGitHub's API refused ${byGit.map((r) => r.id).join(', ')} (${byGit[0].refused}), so ${byGit.length === 1 ? 'it was' : 'they were'} read with git: commits only, releases and sites as last recorded.`));
+  }
   console.log(color.dim(`\n${summary} Checks are recorded in ${rel(statePath(config))}.`));
   return reports.some((r) => r.status === 'error') ? 1 : 0;
 }
 
 async function mark(config, projects) {
   if (!projects) throw new UserError('Name the projects you checked (or use --all).');
-  const gh = client({ token: await findToken() });
+  const gh = await github();
   const state = await readState(config);
   let failed = 0;
   for (const p of projects) {
     try {
-      const record = await markProject(gh, p);
+      const record = await markProject(gh, p, undefined, state.projects[p.id]);
+      const byGit = record.via === 'git';
+      delete record.via;
       state.projects[p.id] = record;
-      console.log(`${color.green('✓')} ${p.id} ${color.dim(`checked ${record.checked}${record.commit ? ` at ${record.commit.slice(0, 7)}` : ''}`)}`);
+      console.log(`${color.green('✓')} ${p.id} ${color.dim(`checked ${record.checked}${record.commit ? ` at ${record.commit.slice(0, 7)}` : ''}${byGit ? ' (read with git: release and site kept as recorded)' : ''}`)}`);
     } catch (e) {
       failed++;
       console.log(`${color.red('✗')} ${p.id} ${e.message}`);
@@ -244,15 +292,19 @@ async function mark(config, projects) {
   return failed ? 1 : 0;
 }
 
-async function discover(config, { json }) {
+async function discover(config, { json, since, all }) {
   if (!config.owner) throw new UserError('Set owner (your GitHub account) in the config to look for new projects.');
-  const gh = client({ token: await findToken() });
-  const repos = await newRepos(gh, config.owner, config.projects, config.ignore);
+  if (since !== undefined && !/^\d{4}-\d\d-\d\d$/.test(since)) throw new UserError(`--since takes a date, YYYY-MM-DD, not "${since}".`);
+  if (since !== undefined && all) throw new UserError('Use --since or --all, not both.');
+  const from = all ? null : (since ?? oldestCheck(await readState(config)));
+  const gh = await github();
+  const repos = await newRepos(gh, config.owner, config.projects, config.ignore, { since: from });
   if (json) {
     console.log(JSON.stringify(repos, null, 2));
     return 0;
   }
-  if (!repos.length) console.log('Every public repo is in the config, ignored, a fork or archived.');
+  if (from) console.log(color.dim(`Repos pushed since ${from}${since ? '' : ', the oldest check (--since or --all for others)'}:`));
+  if (!repos.length) console.log(`Every public repo${from ? ` pushed since ${from}` : ''} is in the config, ignored, a fork or archived.`);
   for (const r of repos) {
     console.log(`${color.bold(r.repo)} ${color.dim(`· pushed ${r.pushed?.slice(0, 10)}${r.language ? ` · ${r.language}` : ''}${r.homepage ? ` · ${r.homepage}` : ''}`)}`);
     if (r.description) console.log(`  ${r.description}`);

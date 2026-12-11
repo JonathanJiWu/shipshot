@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { commandOf, proxyHint, wantsProxy } from '../src/cli.js';
 import { init } from '../src/init.js';
 import { fakeGitHub, run, tempDir } from './helpers.js';
 
@@ -30,15 +31,32 @@ async function site(t) {
   return { dir, file };
 }
 
-/** A GitHub token in the environment for one test, so the CLI doesn't ask the gh CLI for one. */
-function token(t) {
-  const before = process.env.GITHUB_TOKEN;
-  process.env.GITHUB_TOKEN = 'test-token';
+/** An environment variable for one test. */
+function setEnv(t, name, value) {
+  const before = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
   t.after(() => {
-    if (before === undefined) delete process.env.GITHUB_TOKEN;
-    else process.env.GITHUB_TOKEN = before;
+    if (before === undefined) delete process.env[name];
+    else process.env[name] = before;
   });
 }
+
+/** A GitHub token in the environment for one test, so the CLI doesn't ask the gh CLI for one. */
+function token(t) {
+  setEnv(t, 'GITHUB_TOKEN', 'test-token');
+  // And a git that isn't there, so no test reaches the real GitHub through git.
+  setEnv(t, 'SHIPSHOT_GIT', '/nonexistent/git');
+  // And no proxy, whatever the machine running the tests has.
+  for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy']) setEnv(t, name, undefined);
+}
+
+const searchPath = (q) => `/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=100&page=1`;
+const REPOS = [
+  { full_name: 'me/app', fork: false, archived: false, pushed_at: '2026-12-09T00:00:00Z' },
+  { full_name: 'me/next', fork: false, archived: false, description: 'The next one', pushed_at: '2026-12-10T00:00:00Z', language: 'Rust' },
+  { full_name: 'me/older', fork: false, archived: false, description: 'From before', pushed_at: '2026-10-02T00:00:00Z' },
+];
 
 /** GitHub for the test config: me/app at commit B. */
 function github(t) {
@@ -48,10 +66,8 @@ function github(t) {
     '/repos/me/app/commits?sha=main&per_page=100': [{ sha: B, commit: { message: 'Ship it', author: { date: '2026-12-01T00:00:00Z' } } }],
     '/repos/me/lib': { default_branch: 'main', homepage: null, archived: false },
     '/repos/me/lib/commits/main': { sha: B },
-    '/users/me/repos?per_page=100&sort=pushed&type=owner': [
-      { full_name: 'me/app', fork: false, archived: false },
-      { full_name: 'me/next', fork: false, archived: false, description: 'The next one', pushed_at: '2026-12-10T00:00:00Z', language: 'Rust' },
-    ],
+    [searchPath('user:me is:public fork:false archived:false')]: { total_count: 3, items: REPOS },
+    [searchPath('user:me is:public fork:false archived:false pushed:>=2026-11-15')]: { total_count: 2, items: REPOS.slice(0, 2) },
   });
   const { fetch } = globalThis;
   globalThis.fetch = gh.fetch;
@@ -165,7 +181,106 @@ test('new lists repos the config misses', async (t) => {
   assert.equal(code, 0);
   assert.match(out, /me\/next · pushed 2026-12-10 · Rust/);
   assert.match(out, /The next one/);
+  assert.match(out, /me\/older/, 'never checked: every repo');
   assert.doesNotMatch(out, /me\/app/);
+});
+
+test('new suggests repos pushed since the oldest check, or --since, or --all', async (t) => {
+  const { dir, file } = await site(t);
+  const gh = github(t);
+  await mkdir(join(dir, '.shipshot'));
+  await writeFile(join(dir, '.shipshot', 'state.json'), JSON.stringify({ projects: { app: { checked: '2026-12-01' }, lib: { checked: '2026-11-15' } } }));
+
+  const since = await run(['new', '-c', file]);
+  assert.equal(since.code, 0);
+  assert.match(since.out, /Repos pushed since 2026-11-15, the oldest check/);
+  assert.match(since.out, /me\/next/);
+  assert.doesNotMatch(since.out, /me\/older/);
+  assert.match(gh.calls.at(-1).path, /pushed%3A%3E%3D2026-11-15/);
+
+  const all = await run(['new', '--all', '--json', '-c', file]);
+  assert.deepEqual(
+    JSON.parse(all.out).map((r) => r.repo),
+    ['me/next', 'me/older'],
+  );
+
+  const given = await run(['new', '--since', '2026-11-15', '-c', file]);
+  assert.match(given.out, /Repos pushed since 2026-11-15:/);
+
+  const bad = await run(['new', '--since', 'last week', '-c', file]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /--since takes a date, YYYY-MM-DD, not "last week"/);
+  assert.equal((await run(['new', '--since', '2026-11-15', '--all', '-c', file])).code, 1);
+});
+
+/** A git that knows me/app (head D, then C, then B) and nothing else: a script for SHIPSHOT_GIT. */
+async function fakeGitBin(t) {
+  const dir = await tempDir(t);
+  const bin = join(dir, 'git');
+  await writeFile(
+    bin,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const commits = [['${'d'.repeat(40)}', '2026-12-10T00:00:00Z', 'Four'], ['${'c'.repeat(40)}', '2026-12-05T00:00:00Z', 'Three'], ['${B}', '2026-12-01T00:00:00Z', 'Two']];
+if (!args.some((a) => a === 'https://github.com/me/app') && args[0] !== '-C') { console.error('fatal: repository not found'); process.exit(128); }
+if (args[0] === 'ls-remote') console.log('ref: refs/heads/main\\tHEAD\\n' + commits[0][0] + '\\tHEAD');
+else if (args[0] === 'clone') fs.mkdirSync(args.at(-1), { recursive: true });
+else if (args[2] === 'log') {
+  const stop = args.at(-1).includes('..') ? commits.findIndex((c) => c[0] === args.at(-1).split('..')[0]) : commits.length;
+  for (const c of commits.slice(0, stop)) console.log(c.join('\\x1f'));
+}
+`,
+  );
+  await chmod(bin, 0o755);
+  setEnv(t, 'SHIPSHOT_GIT', bin);
+}
+
+test('check and mark read a repo with git when the API refuses it', async (t) => {
+  const { dir, file } = await site(t);
+  github(t);
+  await fakeGitBin(t);
+  const { fetch } = globalThis;
+  globalThis.fetch = async (url, init) =>
+    url.includes('/repos/me/app') ? new Response(JSON.stringify({ message: 'GitHub access to this repository is not enabled for this session' }), { status: 403 }) : fetch(url, init);
+  await mkdir(join(dir, '.shipshot'));
+  await writeFile(join(dir, '.shipshot', 'state.json'), JSON.stringify({ projects: { app: { checked: '2026-11-20', commit: B, release: 'v1.0', homepage: null } } }));
+
+  const check = await run(['check', 'app', '-c', file]);
+  assert.equal(check.code, 0, check.out);
+  assert.match(check.out, /app\s+2026-11-20\s+2 new commits · read with git/);
+  assert.match(check.out, /ddddddd Four/);
+  assert.match(check.out, /GitHub's API refused app \(GitHub answered 403 for \/repos\/me\/app: GitHub access to this repository is not enabled for this session\), so it was read with git/);
+
+  const json = JSON.parse((await run(['check', 'app', '--json', '-c', file])).out);
+  assert.equal(json[0].via, 'git');
+  assert.equal(json[0].commits, 2);
+
+  const mark = await run(['mark', 'app', '-c', file]);
+  assert.equal(mark.code, 0, mark.out);
+  assert.match(mark.out, /✓ app checked \d{4}-\d\d-\d\d at ddddddd \(read with git: release and site kept as recorded\)/);
+  const state = JSON.parse(await readFile(join(dir, '.shipshot', 'state.json'), 'utf8'));
+  assert.deepEqual(Object.keys(state.projects.app), ['checked', 'commit', 'release', 'homepage']);
+  assert.equal(state.projects.app.commit, 'd'.repeat(40));
+  assert.equal(state.projects.app.release, 'v1.0');
+});
+
+test('with HTTPS_PROXY set, fetch is pointed at it: by relaunching, or with a hint', () => {
+  const proxy = { HTTPS_PROXY: 'http://proxy:8080' };
+  assert.equal(wantsProxy(proxy, '24.1.0'), true);
+  assert.equal(wantsProxy(proxy, '22.21.0'), true);
+  assert.equal(wantsProxy(proxy, '22.20.0'), false);
+  assert.equal(wantsProxy(proxy, '20.19.0'), false);
+  assert.equal(wantsProxy({ https_proxy: 'http://proxy:8080' }, '24.0.0'), true);
+  assert.equal(wantsProxy({ ...proxy, NODE_USE_ENV_PROXY: '1' }, '24.0.0'), false, 'already on');
+  assert.equal(wantsProxy({ ...proxy, NODE_USE_ENV_PROXY: '0' }, '24.0.0'), false, 'turned off');
+  assert.equal(wantsProxy({}, '24.0.0'), false);
+  assert.match(proxyHint(proxy), /NODE_USE_ENV_PROXY=1/);
+  assert.equal(proxyHint({ ...proxy, NODE_USE_ENV_PROXY: '1' }), '');
+  assert.equal(proxyHint({}), '');
+  assert.equal(commandOf(['-c', 'site.config.js', 'check', 'app']), 'check');
+  assert.equal(commandOf(['--json', 'new']), 'new');
+  assert.equal(commandOf(['--nope']), null);
 });
 
 test('init starts a config and installs the skill, and keeps what is there', async (t) => {

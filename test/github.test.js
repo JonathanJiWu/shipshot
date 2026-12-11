@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkProject, client, findToken, markProject, newRepos, readState, writeState } from '../src/github.js';
-import { fakeGitHub, reply, tempDir } from './helpers.js';
+import { checkProject, client, findToken, gitRunner, gitSnapshot, markProject, newRepos, oldestCheck, readState, writeState } from '../src/github.js';
+import { fakeGit, fakeGitHub, reply, tempDir } from './helpers.js';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -87,13 +87,17 @@ test('a new release, a new site and archiving are changes; unrecorded facts are 
 
 test('a project without a repo, and one GitHub fails on, are reported, not thrown', async () => {
   const { fetch } = fakeGitHub({ '/repos/me/app': reply(500, { message: 'Server Error' }) });
-  const gh = client({ fetch });
+  const gh = client({ fetch, git: null });
   assert.equal((await checkProject(gh, { id: 'x', repo: null })).status, 'no-repo');
   const r = await checkProject(gh, project);
   assert.equal(r.status, 'error');
   assert.equal(r.error, 'GitHub answered 500 for /repos/me/app: Server Error');
-  const gone = await checkProject(client({ fetch: fakeGitHub({}).fetch }), project);
+  const gone = await checkProject(client({ fetch: fakeGitHub({}).fetch, git: null }), project);
   assert.match(gone.error, /me\/app isn't on GitHub, or isn't public/);
+  // With git, and git can't read it either: both are said.
+  const both = await checkProject(client({ fetch, git: fakeGit({}).git }), project);
+  assert.equal(both.status, 'error');
+  assert.equal(both.error, "GitHub answered 500 for /repos/me/app: Server Error (and git couldn't read it either: fatal: could not read Username for 'https://github.com': terminal prompts disabled)");
 });
 
 test('the client sends the token, and drops one GitHub refuses', async () => {
@@ -125,18 +129,71 @@ test('markProject records the commit, release and site', async () => {
   assert.deepEqual(await markProject(client({ fetch }), { id: 'x', repo: null }, '2026-12-11'), { checked: '2026-12-11' });
 });
 
+const search = (q) => `/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=100&page=1`;
+const repoList = [
+  { full_name: 'me/App', fork: false, archived: false, pushed_at: '2026-12-09T00:00:00Z' },
+  { full_name: 'me/new-thing', fork: false, archived: false, description: 'New', homepage: '', pushed_at: '2026-12-10T00:00:00Z', language: 'Go', stargazers_count: 2 },
+  { full_name: 'me/forked', fork: true, archived: false, pushed_at: '2026-12-10T00:00:00Z' },
+  { full_name: 'me/old', fork: false, archived: true, pushed_at: '2026-12-10T00:00:00Z' },
+  { full_name: 'me/years-ago', fork: false, archived: false, pushed_at: '2019-03-01T00:00:00Z' },
+];
+
 test('newRepos lists public repos the config misses', async () => {
-  const list = [
-    { full_name: 'me/App', fork: false, archived: false },
-    { full_name: 'me/new-thing', fork: false, archived: false, description: 'New', homepage: '', pushed_at: '2026-12-10T00:00:00Z', language: 'Go', stargazers_count: 2 },
-    { full_name: 'me/forked', fork: true, archived: false },
-    { full_name: 'me/old', fork: false, archived: true },
-  ];
-  const { fetch } = fakeGitHub({ '/users/me/repos?per_page=100&sort=pushed&type=owner': list });
+  const { fetch, calls } = fakeGitHub({ [search('user:me is:public fork:false archived:false')]: { total_count: 5, items: repoList } });
   const repos = await newRepos(client({ fetch }), 'me', [project]);
-  assert.deepEqual(repos, [{ repo: 'me/new-thing', description: 'New', homepage: null, pushed: '2026-12-10T00:00:00Z', language: 'Go', stars: 2, topics: [] }]);
-  assert.deepEqual(await newRepos(client({ fetch }), 'me', [project], ['me/NEW-*']), []);
-  assert.equal((await newRepos(client({ fetch }), 'me', [project], ['me/new.thing'])).length, 1, 'a dot is a dot');
+  assert.deepEqual(
+    repos.map((r) => r.repo),
+    ['me/new-thing', 'me/years-ago'],
+  );
+  assert.deepEqual(repos[0], { repo: 'me/new-thing', description: 'New', homepage: null, pushed: '2026-12-10T00:00:00Z', language: 'Go', stars: 2, topics: [] });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(
+    (await newRepos(client({ fetch }), 'me', [project], ['me/NEW-*', 'me/years-*'])),
+    [],
+  );
+  assert.equal((await newRepos(client({ fetch }), 'me', [project], ['me/new.thing'])).length, 2, 'a dot is a dot');
+});
+
+test('newRepos since a date asks search for repos pushed since then', async () => {
+  const recent = repoList.filter((r) => r.pushed_at >= '2026-12-01');
+  const { fetch, calls } = fakeGitHub({ [search('user:me is:public fork:false archived:false pushed:>=2026-12-01')]: { total_count: recent.length, items: recent } });
+  const repos = await newRepos(client({ fetch }), 'me', [project], [], { since: '2026-12-01' });
+  assert.deepEqual(
+    repos.map((r) => r.repo),
+    ['me/new-thing'],
+  );
+  assert.match(calls[0].path, /pushed%3A%3E%3D2026-12-01/);
+});
+
+test('newRepos pages through search results', async () => {
+  const many = Array.from({ length: 150 }, (_, i) => ({ full_name: `me/r${i}`, fork: false, archived: false, pushed_at: '2026-12-10T00:00:00Z' }));
+  const q = encodeURIComponent('user:me is:public fork:false archived:false');
+  const { fetch } = fakeGitHub({
+    [`/search/repositories?q=${q}&sort=updated&per_page=100&page=1`]: { total_count: 150, items: many.slice(0, 100) },
+    [`/search/repositories?q=${q}&sort=updated&per_page=100&page=2`]: { total_count: 150, items: many.slice(100) },
+  });
+  assert.equal((await newRepos(client({ fetch }), 'me', [])).length, 150);
+});
+
+test('newRepos falls back to the account\'s repo list when search fails, still by date', async () => {
+  const { fetch, calls } = fakeGitHub({
+    [search('user:me is:public fork:false archived:false pushed:>=2026-12-01')]: reply(403, { message: 'This GitHub API path is not available' }),
+    '/users/me/repos?per_page=100&sort=pushed&type=owner': repoList,
+  });
+  const repos = await newRepos(client({ fetch }), 'me', [project], [], { since: '2026-12-01' });
+  assert.deepEqual(
+    repos.map((r) => r.repo),
+    ['me/new-thing'],
+  );
+  assert.equal(calls.length, 2);
+  // Both refused: the search's answer is the error.
+  const none = fakeGitHub({ [search('user:me is:public fork:false archived:false')]: reply(403, { message: 'Nope' }), '/users/me/repos?per_page=100&sort=pushed&type=owner': reply(403, { message: 'Also nope' }) });
+  await assert.rejects(newRepos(client({ fetch: none.fetch }), 'me', []), /403 for \/search\/repositories.*: Nope/);
+});
+
+test('oldestCheck is the earliest recorded check', () => {
+  assert.equal(oldestCheck({ projects: {} }), null);
+  assert.equal(oldestCheck({ projects: { a: { checked: '2026-12-01' }, b: { checked: '2026-10-15' }, c: {} } }), '2026-10-15');
 });
 
 test('state round-trips, sorted by project', async (t) => {
@@ -153,4 +210,120 @@ test('state round-trips, sorted by project', async (t) => {
 test('findToken prefers GITHUB_TOKEN, then GH_TOKEN', async () => {
   assert.equal(await findToken({ GITHUB_TOKEN: 'one', GH_TOKEN: 'two' }), 'one');
   assert.equal(await findToken({ GH_TOKEN: 'two' }), 'two');
+});
+
+const C = 'c'.repeat(40);
+const D = 'd'.repeat(40);
+/** The API refusing me/app, as a cloud session's proxy does for a repo it isn't attached to. */
+const refusing = () => fakeGitHub({ '/repos/me/app': reply(403, { message: 'GitHub access to this repository is not enabled for this session' }) });
+/** me/app in git: head D, then C, then the recorded A. */
+const inGit = (extra = {}) =>
+  fakeGit({
+    'me/app': {
+      branch: 'main',
+      commits: [
+        { sha: D, date: '2026-12-10T00:00:00Z', message: 'Four' },
+        { sha: C, date: '2026-12-05T00:00:00Z', message: 'Three' },
+        { sha: A, date: '2026-11-01T00:00:00Z', message: 'Two' },
+        { sha: 'e'.repeat(40), date: '2026-10-01T00:00:00Z', message: 'One' },
+      ],
+      ...extra,
+    },
+  });
+
+test('when the API refuses a repo, check counts its commits with git', async () => {
+  const git = inGit();
+  const r = await checkProject(client({ fetch: refusing().fetch, git: git.git }), project, { checked: '2026-11-01', commit: A, release: 'v1.0', homepage: repo.homepage });
+  assert.equal(r.status, 'changed');
+  assert.equal(r.via, 'git');
+  assert.match(r.refused, /403 for \/repos\/me\/app: GitHub access to this repository is not enabled/);
+  assert.equal(r.commits, 2);
+  assert.deepEqual(
+    r.recent.map((c) => [c.sha, c.message, c.date]),
+    [
+      ['ddddddd', 'Four', '2026-12-10T00:00:00Z'],
+      ['ccccccc', 'Three', '2026-12-05T00:00:00Z'],
+    ],
+  );
+  // git can't see releases or sites, so they aren't news either way.
+  assert.equal(r.newRelease, null);
+  assert.equal(r.homepage, null);
+  assert.equal(r.now.commit, D);
+  const clone = git.calls.find((c) => c[0] === 'clone');
+  assert.ok(clone.includes('--filter=tree:0') && clone.includes('--bare') && clone.includes('main'), clone.join(' '));
+  assert.ok(!clone.includes('--depth'));
+});
+
+test('with git: an unchanged head is current without cloning, and a new project gets its latest commits', async () => {
+  const fetch = refusing().fetch;
+  const same = inGit();
+  const r = await checkProject(client({ fetch, git: same.git }), project, { checked: '2026-12-10', commit: D, release: 'v1.1' });
+  assert.equal(r.status, 'current');
+  assert.equal(r.commits, 0);
+  assert.ok(!same.calls.some((c) => c[0] === 'clone'));
+
+  const fresh = inGit();
+  const u = await checkProject(client({ fetch, git: fresh.git }), project);
+  assert.equal(u.status, 'unchecked');
+  assert.equal(u.commits, null);
+  assert.equal(u.recent.length, 4);
+  const clone = fresh.calls.find((c) => c[0] === 'clone');
+  assert.equal(clone[clone.indexOf('--depth') + 1], '5');
+});
+
+test('with git: a rewritten history counts commits since the check date, and a failed clone still flags the move', async () => {
+  const fetch = refusing().fetch;
+  const rewritten = await checkProject(client({ fetch, git: inGit().git }), project, { checked: '2026-12-01', commit: B });
+  assert.equal(rewritten.status, 'changed');
+  assert.equal(rewritten.commits, 2);
+
+  const noClone = await checkProject(client({ fetch, git: inGit({ noClone: true }).git }), project, { checked: '2026-12-01', commit: A });
+  assert.equal(noClone.status, 'changed');
+  assert.equal(noClone.commits, null);
+  assert.deepEqual(noClone.recent, []);
+});
+
+test('when the API gives out partway, git counts the commits', async () => {
+  const { fetch } = github({
+    [`/repos/me/app/compare/${A}...${B}`]: reply(403, { message: 'API rate limit exceeded' }),
+    '/repos/me/app/commits?sha=main&per_page=100&since=2026-11-01T00:00:00Z': reply(403, { message: 'API rate limit exceeded' }),
+  });
+  const git = fakeGit({ 'me/app': { branch: 'main', commits: [{ sha: B, date: '2026-12-01T00:00:00Z', message: 'Two' }, { sha: A, date: '2026-10-01T00:00:00Z', message: 'One' }] } });
+  const r = await checkProject(client({ fetch, git: git.git }), project, { checked: '2026-11-01', commit: A, release: 'v1.1', homepage: repo.homepage });
+  assert.equal(r.status, 'changed');
+  assert.equal(r.commits, 1);
+  assert.equal(r.via, undefined, 'the facts still came from the API');
+  assert.equal(r.release.tag, 'v1.1');
+});
+
+test('markProject with git records the commit and keeps the recorded release and site', async () => {
+  const gh = client({ fetch: refusing().fetch, git: inGit().git });
+  assert.deepEqual(await markProject(gh, project, '2026-12-11', { checked: '2026-11-01', commit: A, release: 'v1.0', homepage: repo.homepage, archived: true }), {
+    checked: '2026-12-11',
+    commit: D,
+    release: 'v1.0',
+    homepage: repo.homepage,
+    archived: true,
+    via: 'git',
+  });
+  assert.deepEqual(await markProject(gh, project, '2026-12-11'), { checked: '2026-12-11', commit: D, via: 'git' });
+  const nobody = client({ fetch: refusing().fetch, git: fakeGit({}).git });
+  await assert.rejects(markProject(nobody, project, '2026-12-11'), /403 for \/repos\/me\/app.*\(and git couldn't read it either: fatal: could not read Username/);
+});
+
+test('gitSnapshot reads the default branch and head from ls-remote', async () => {
+  const out = `ref: refs/heads/trunk\tHEAD\n${C}\tHEAD\n`;
+  assert.deepEqual(await gitSnapshot(async () => out, 'me/app'), { branch: 'trunk', commit: C, via: 'git' });
+  await assert.rejects(gitSnapshot(async () => '', 'me/app'), /git found no default branch in me\/app/);
+  // The real runner runs git.
+  assert.match(await gitRunner()(['--version']), /^git version/);
+});
+
+test('the client explains a GitHub it cannot reach, with its hint', async () => {
+  const down = async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+  };
+  await assert.rejects(client({ fetch: down }).get('/x'), /^Error: Couldn't reach GitHub for \/x \(ECONNREFUSED\)$/);
+  const limited = async () => new Response('{"message":"limit"}', { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+  await assert.rejects(client({ fetch: limited, hint: 'Try the proxy' }).get('/x'), /\(rate limited: set GITHUB_TOKEN, or sign in with gh\)\. Try the proxy$/);
 });
