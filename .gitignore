@@ -1,0 +1,5 @@
+node_modules/
+*.log
+.DS_Store
+# --html keeps each composition's page beside its image
+docs/*.html

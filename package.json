@@ -1,0 +1,66 @@
+{
+  "name": "shipshot",
+  "version": "0.1.0",
+  "description": "Polished product shots and up-to-date case studies for the projects you ship.",
+  "keywords": [
+    "portfolio",
+    "screenshot",
+    "mockup",
+    "product-shot",
+    "playwright",
+    "claude-code",
+    "case-study"
+  ],
+  "license": "MIT",
+  "author": "Jonathan Wu",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JonathanJiWu/shipshot.git"
+  },
+  "homepage": "https://github.com/JonathanJiWu/shipshot#readme",
+  "bugs": {
+    "url": "https://github.com/JonathanJiWu/shipshot/issues"
+  },
+  "type": "module",
+  "bin": {
+    "shipshot": "bin/shipshot.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "templates",
+    "index.d.ts"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "gallery": "node bin/shipshot.js compose --config examples/shipshot.config.js"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "playwright": "^1.63.0",
+    "typescript": "^6.0.3"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  }
+}

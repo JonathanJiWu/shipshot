@@ -1,0 +1,14 @@
+{
+  // Checks index.d.ts, and the template and examples against it: npm run typecheck
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowJs": true,
+    "checkJs": true,
+    "types": ["node"]
+  },
+  "files": ["test/types.ts", "templates/shipshot.config.js", "examples/shipshot.config.js"]
+}
