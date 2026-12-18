@@ -49,10 +49,18 @@ export function gitRunner(bin = 'git') {
     const { stdout } = await promisify(execFile)(bin, args, {
       timeout: 120_000,
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+      env: { ...gitEnv(process.env), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
     });
     return stdout;
   };
+}
+
+// Variables that point git at a repository: a git hook exports some, and they'd override -C.
+const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX'];
+
+/** The environment without the variables that would point git at another repository. */
+export function gitEnv(env) {
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !REPO_VARS.includes(k)));
 }
 
 /**
@@ -156,7 +164,7 @@ async function gitCommitsSince(git, repo, now, before) {
     const strip = (list) => list.map(({ full, ...c }) => c);
     if (!before.checked) return { count: null, recent: strip(all.slice(0, 5)) };
     const known = before.commit && all.some((c) => c.full === before.commit);
-    const since = known ? await log(`${before.commit}..HEAD`) : all.filter((c) => c.date >= `${before.checked}T00:00:00Z`);
+    const since = known ? await log(`${before.commit}..HEAD`) : all.filter((c) => Date.parse(c.date) >= Date.parse(`${before.checked}T00:00:00Z`));
     return { count: since.length, recent: strip(since.slice(0, 5)) };
   } catch {
     // The head is known even if its history isn't: the project has moved on, by how much is unknown.
@@ -226,7 +234,7 @@ export async function checkProject(gh, project, before = {}) {
     const homepage = 'homepage' in before && 'homepage' in now && now.homepage !== before.homepage ? { from: before.homepage, to: now.homepage } : null;
     const archived = !!now.archived && !before.archived;
     // A head that moved when the commits couldn't be counted.
-    const moved = count === null && !!before.commit && before.commit !== now.commit;
+    const moved = count === null && before.commit !== now.commit;
     const status = !before.checked ? 'unchecked' : count || moved || newRelease || homepage || archived ? 'changed' : 'current';
     const via = now.via ? { via: now.via, refused } : {};
     return { ...base, status, commits: count, recent, release: now.release, newRelease, homepage, site: now.homepage, archived, ...via, now };

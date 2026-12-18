@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkProject, client, findToken, gitRunner, gitSnapshot, markProject, newRepos, oldestCheck, readState, writeState } from '../src/github.js';
+import { checkProject, client, findToken, gitEnv, gitRunner, gitSnapshot, markProject, newRepos, oldestCheck, readState, writeState } from '../src/github.js';
 import { fakeGit, fakeGitHub, reply, tempDir } from './helpers.js';
 
 const A = 'a'.repeat(40);
@@ -326,4 +326,29 @@ test('the client explains a GitHub it cannot reach, with its hint', async () => 
   await assert.rejects(client({ fetch: down }).get('/x'), /^Error: Couldn't reach GitHub for \/x \(ECONNREFUSED\)$/);
   const limited = async () => new Response('{"message":"limit"}', { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
   await assert.rejects(client({ fetch: limited, hint: 'Try the proxy' }).get('/x'), /\(rate limited: set GITHUB_TOKEN, or sign in with gh\)\. Try the proxy$/);
+});
+
+test('with git: commits are counted by instant, whatever their time zone', async () => {
+  const git = fakeGit({
+    'me/app': {
+      branch: 'main',
+      commits: [
+        { sha: D, date: '2026-11-30T20:30:00-05:00', message: 'Late in New York, Dec 1 in UTC' },
+        { sha: C, date: '2026-12-01T09:00:00+14:00', message: 'Early in Kiribati, Nov 30 in UTC' },
+      ],
+    },
+  });
+  const r = await checkProject(client({ fetch: refusing().fetch, git: git.git }), project, { checked: '2026-12-01', commit: B });
+  assert.equal(r.commits, 1);
+  assert.equal(r.recent[0].sha, 'ddddddd');
+});
+
+test('with git: commits that could not be counted are a change even with no commit recorded', async () => {
+  const r = await checkProject(client({ fetch: refusing().fetch, git: inGit({ noClone: true }).git }), project, { checked: '2026-12-01' });
+  assert.equal(r.status, 'changed');
+  assert.equal(r.commits, null);
+});
+
+test('git runs without the variables a git hook exports', () => {
+  assert.deepEqual(gitEnv({ GIT_DIR: '.git', GIT_WORK_TREE: '.', GIT_INDEX_FILE: 'x', PATH: '/bin', GIT_TERMINAL_PROMPT: '0' }), { PATH: '/bin', GIT_TERMINAL_PROMPT: '0' });
 });
